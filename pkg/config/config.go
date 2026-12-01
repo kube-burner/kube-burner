@@ -320,7 +320,10 @@ func ParseWithUserdata(uuid string, timeout time.Duration, configFileReader, use
 			configSpec.Jobs[i].PreLoadImages = false
 		}
 	}
-	configSpec.GlobalConfig.Timeout = timeout
+	// A zero timeout keeps the one from the config file (global.timeout), or the default.
+	if timeout > 0 {
+		configSpec.GlobalConfig.Timeout = timeout
+	}
 	configSpec.GlobalConfig.RUNID = uid.NewString()
 	return configSpec, nil
 }

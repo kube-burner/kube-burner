@@ -127,7 +127,12 @@ func initCmd() *cobra.Command {
 				}
 				defer userDataFileReader.Close()
 			}
-			configSpec, err := config.ParseWithUserdata(uuid, timeout, configFileReader, userDataFileReader, allowMissingKeys, nil, setVars)
+			// Only override global.timeout from the config file when --timeout is set explicitly.
+			var timeoutOverride time.Duration
+			if cmd.Flags().Changed("timeout") {
+				timeoutOverride = timeout
+			}
+			configSpec, err := config.ParseWithUserdata(uuid, timeoutOverride, configFileReader, userDataFileReader, allowMissingKeys, nil, setVars)
 			if err != nil {
 				log.Error("Config error")
 				fmt.Printf("%s", err.Error())
@@ -155,7 +160,7 @@ func initCmd() *cobra.Command {
 	cmd.Flags().StringVar(&uuid, "uuid", "", "Benchmark UUID (generated automatically if not provided)")
 	cmd.Flags().StringVarP(&metricsEndpoint, "metrics-endpoint", "e", "", "YAML file with a list of metric endpoints")
 	cmd.Flags().BoolVar(&skipTLSVerify, "skip-tls-verify", true, "Verify prometheus TLS certificate")
-	cmd.Flags().DurationVarP(&timeout, "timeout", "", 4*time.Hour, "Benchmark timeout")
+	cmd.Flags().DurationVarP(&timeout, "timeout", "", 4*time.Hour, "Benchmark timeout, overrides global.timeout from the config file when set")
 	cmd.Flags().StringVarP(&configFile, "config", "c", "", "Config file path or URL")
 	cmd.Flags().StringVarP(&configMap, "configmap", "", "", "Configmap holding all the configuration: config.yml, metrics.yml and alerts.yml. metrics and alerts are optional")
 	cmd.Flags().StringVarP(&namespace, "namespace", "n", "default", "Namespace where the configmap is")
