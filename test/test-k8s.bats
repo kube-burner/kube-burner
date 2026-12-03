@@ -55,6 +55,9 @@ setup() {
 }
 
 teardown() {
+  if [[ -n "${other_preload_ns:-}" ]]; then
+    kubectl delete namespace "${other_preload_ns}" --ignore-not-found
+  fi
   kubectl delete ns -l kube-burner.io/uuid=${UUID} --ignore-not-found
 }
 
@@ -123,10 +126,21 @@ teardown_file() {
 @test "kube-burner.yml: preload=true; set-churn-mode=namespaces; set-gc=false" {
   export CRD=true
   export JOB_ITERATIONS=11
+  # Test preload cleanup when another run has a preload namespace on the cluster.
+  local other_uuid
+  other_uuid=$(uuidgen)
+  other_preload_ns="preload-test-${other_uuid}"
+  kubectl create namespace "${other_preload_ns}"
+  kubectl label namespace "${other_preload_ns}" kube-burner.io/job=preload "kube-burner.io/uuid=${other_uuid}"
   cp kube-burner.yml /tmp/kube-burner.yml
   run_cmd ${KUBE_BURNER} init -c /tmp/kube-burner.yml --uuid=${UUID} --set global.gc=false,jobs.0.churnConfig.mode=namespaces,jobs.0.preLoadImages=true,jobs.0.churnConfig.cycles=2 --log-level=debug
   verify_object_count TestCR 5 cr-crd kube-burner.io/uuid=${UUID}
   check_file_exists "kube-burner-${UUID}.log"
+  # The current run cleans up its preload namespace and leaves the other run's namespace intact.
+  local preload_selector="kube-burner.io/job=preload,kube-burner.io/uuid=${UUID}"
+  grep -F "Deleting 1 namespaces with label: ${preload_selector}" "kube-burner-${UUID}.log"
+  verify_object_count namespace 0 "" "${preload_selector}"
+  kubectl get namespace "${other_preload_ns}"
   verify_object_count namespace 12 "" kube-burner.io/job=${JOB_NAME},kube-burner.io/uuid=${UUID}
   verify_object_count pod 24 "" kube-burner.io/job=${JOB_NAME},kube-burner.io/uuid=${UUID} status.phase==Running
   verify_object_count pod 12 default kube-burner.io/job=${JOB_NAME},kube-burner.io/uuid=${UUID} status.phase==Running
