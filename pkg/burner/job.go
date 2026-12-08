@@ -188,7 +188,10 @@ func Run(configSpec config.Spec, kubeClientProvider *config.KubeClientProvider, 
 					churnStart := time.Now().UTC()
 					jobExecutor.ChurnStart = &churnStart
 					executedJobs[jobIdx].JobConfig.ChurnStart = &churnStart
-					jobExecutor.RunCreateJobWithChurn(ctx)
+					if churnErrs := jobExecutor.RunCreateJobWithChurn(ctx); len(churnErrs) > 0 {
+						errs = append(errs, churnErrs...)
+						innerRC = 1
+					}
 					churnEnd := time.Now().UTC()
 					jobExecutor.ChurnEnd = &churnEnd
 					executedJobs[jobIdx].JobConfig.ChurnEnd = &churnEnd
