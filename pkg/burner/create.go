@@ -278,16 +278,10 @@ func (ex *JobExecutor) setupCreateJob() {
 	var f io.ReadCloser
 	var err error
 	log.Debugf("Preparing create job: %s", ex.Name)
-	ex.midPoint = &midPointTracker{}
 	for _, o := range ex.Objects {
 		if o.Replicas < 1 {
 			log.Warnf("Object template %s has replicas %d < 1, skipping", o.ObjectTemplate, o.Replicas)
 			continue
-		}
-		if o.RunOnce {
-			ex.midPoint.totalReplicas += o.Replicas
-		} else {
-			ex.midPoint.totalReplicas += o.Replicas * ex.JobIterations
 		}
 		log.Debugf("Rendering template: %s", o.ObjectTemplate)
 		f, err = fileutils.GetWorkloadReader(o.ObjectTemplate, ex.embedCfg)
@@ -338,6 +332,7 @@ func (ex *JobExecutor) setupCreateJob() {
 
 		}
 	}
+	ex.midPoint = newMidPointTracker(ex.objects, ex.JobIterations)
 }
 
 // RunCreateJob executes a creation job
@@ -709,6 +704,28 @@ func (ex *JobExecutor) notifyMidPoint() {
 	ex.midPoint.once.Do(func() {
 		ex.stageNotifier.NotifyJobStage(config.MidPoint)
 	})
+}
+
+// newMidPointTracker counts the objects the initial create phase creates. An
+// object with repeatEveryNIterations > 1 is created every Nth iteration only, so
+// it counts once per N iterations.
+func newMidPointTracker(objects []*object, jobIterations int) *midPointTracker {
+	totalReplicas := 0
+	for _, o := range objects {
+		if o.Replicas < 1 {
+			continue
+		}
+		if o.RunOnce {
+			totalReplicas += o.Replicas
+			continue
+		}
+		iterations := jobIterations
+		if o.RepeatEveryNIterations > 1 {
+			iterations = (jobIterations + o.RepeatEveryNIterations - 1) / o.RepeatEveryNIterations
+		}
+		totalReplicas += o.Replicas * iterations
+	}
+	return &midPointTracker{totalReplicas: totalReplicas}
 }
 
 // notifyMidpoint counts a successful create from the initial create phase and
