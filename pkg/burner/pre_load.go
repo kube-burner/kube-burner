@@ -89,15 +89,24 @@ func preLoadImages(ctx context.Context, job JobExecutor, clientSet kubernetes.In
 	}
 	preloadCtx, preloadCancel := context.WithTimeout(ctx, job.PreLoadPeriod)
 	defer preloadCancel()
+	nsLabels := map[string]string{
+		config.KubeBurnerLabelJob:  "preload",
+		config.KubeBurnerLabelUUID: job.uuid,
+	}
+	if err := util.CreateNamespace(clientSet, preLoadNs, nsLabels, nil); err != nil {
+		return fmt.Errorf("pre-load: creating namespace: %v", err)
+	}
+	defer func() {
+		if err := util.CleanupNamespacesByLabel(context.Background(), clientSet, fmt.Sprintf("%s=preload,%s=%s", config.KubeBurnerLabelJob, config.KubeBurnerLabelUUID, job.uuid)); err != nil {
+			log.Warnf("pre-load: %v", err)
+		}
+	}()
 	preloadDSName, desired, err := createDSs(preloadCtx, clientSet, imageList, job.PreLoadNodeLabels)
 	if err != nil {
 		return fmt.Errorf("pre-load: %v", err)
 	}
 	log.Infof("Pre-load: Waiting for images to be pulled on %d nodes (timeout %v)", desired, job.PreLoadPeriod)
 	waitForImagePull(preloadCtx, clientSet, preloadDSName, desired, len(imageList))
-	if err := util.CleanupNamespacesByLabel(context.Background(), clientSet, "kube-burner.io/job=preload"); err != nil {
-		log.Warnf("pre-load: %v", err)
-	}
 	return nil
 }
 
@@ -243,12 +252,6 @@ func extractImagesFromObject(uns *unstructured.Unstructured, renderedObj []byte)
 }
 
 func createDSs(ctx context.Context, clientSet kubernetes.Interface, imageList []string, nodeSelectorLabels map[string]string) (string, int, error) {
-	nsLabels := map[string]string{
-		config.KubeBurnerLabelJob: "preload",
-	}
-	if err := util.CreateNamespace(clientSet, preLoadNs, nsLabels, nil); err != nil {
-		return "", 0, fmt.Errorf("creating namespace: %v", err)
-	}
 	dsName := "preload"
 	ds := appsv1.DaemonSet{
 		TypeMeta: metav1.TypeMeta{
