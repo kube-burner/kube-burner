@@ -106,7 +106,7 @@ Kube-burner has defined a series of exit codes that can help to programmatically
 |--------|--------|
 | 0 | Benchmark execution finished normally |
 | 1 | Generic exit code, returned on a unrecoverable error (i.e: API Authorization error or config parsing error) |
-| 2 | Benchmark timeout, returned when kube-burner's execution time exceeds the value passed in the `--timeout` flag |
+| 2 | Benchmark timeout, returned when kube-burner's execution time exceeds `global.timeout` from the config file, or the `--timeout` flag when set |
 | 3 | Alerting error, returned when a `error` or `critical` level alert is fired |
 | 4 | Measurement error, returned on some measurements error conditions, like `thresholds` |
 
