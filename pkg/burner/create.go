@@ -35,6 +35,7 @@ import (
 	"github.com/kube-burner/kube-burner/v2/pkg/config"
 	"github.com/kube-burner/kube-burner/v2/pkg/util"
 	"github.com/kube-burner/kube-burner/v2/pkg/util/fileutils"
+	corev1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -197,7 +198,7 @@ func (ex *JobExecutor) deleteClusterScopedObjects(ctx context.Context, caches []
 		resourceInterface := ex.dynamicClient.Resource(cache.obj.gvr)
 
 		for i := iterationStart; i < iterationEnd; i++ {
-			if i%cache.obj.RepeatEveryNIterations == 0 {
+			if cache.obj.RepeatEveryNIterations <= 1 || i%cache.obj.RepeatEveryNIterations == 0 {
 				items, exists := cache.itemsByIteration[i]
 				if !exists {
 					continue
@@ -830,32 +831,98 @@ func (ex *JobExecutor) createNamespace(ns string, nsLabels, nsAnnotations map[st
 	return ns
 }
 
+type iterationRange struct {
+	start int
+	end   int
+}
+
+func parseNamespaceIndex(name string) (int, bool) {
+	sep := strings.LastIndex(name, "-")
+	if sep < 0 || sep+1 >= len(name) {
+		return 0, false
+	}
+	idx, err := strconv.Atoi(name[sep+1:])
+	if err != nil || idx < 0 {
+		return 0, false
+	}
+	return idx, true
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// churnedIterationRanges maps deleted churn namespaces to merged [start, end)
+// iteration intervals matching RunCreateJob and generateNamespace semantics.
+func (ex *JobExecutor) churnedIterationRanges(churnedNamespaces []corev1.Namespace) []iterationRange {
+	if ex.JobIterations <= 0 {
+		return nil
+	}
+	if !ex.NamespacedIterations {
+		return []iterationRange{{start: 0, end: ex.JobIterations}}
+	}
+	iterPerNs := ex.IterationsPerNamespace
+	if iterPerNs <= 0 {
+		iterPerNs = 1
+	}
+	ranges := make([]iterationRange, 0, len(churnedNamespaces))
+	for _, ns := range churnedNamespaces {
+		nsIdx, ok := parseNamespaceIndex(ns.Name)
+		if !ok {
+			continue
+		}
+		start := nsIdx * iterPerNs
+		if start >= ex.JobIterations {
+			continue
+		}
+		end := min((nsIdx+1)*iterPerNs, ex.JobIterations)
+		if len(ranges) > 0 && ranges[len(ranges)-1].end == start {
+			ranges[len(ranges)-1].end = end
+			continue
+		}
+		ranges = append(ranges, iterationRange{start: start, end: end})
+	}
+	return ranges
+}
+
 // RunCreateJobWithChurn executes a churn creation job
 func (ex *JobExecutor) RunCreateJobWithChurn(ctx context.Context) []error {
+	if ex.ChurnConfig.Mode == config.ChurnNamespaces && !ex.nsRequired {
+		log.Info("No namespaces were created in this job, skipping churning stage")
+		return nil
+	}
 	// MidPoint only tracks the initial create phase
 	// Cleanup namespaces based on the labels we added to the objects
 	log.Infof("Churning mode: %s", ex.ChurnConfig.Mode)
-	var hookErrors []error
+	var errs []error
 	// Execute beforeChurn hooks
-	if ex.executeHooksForJobStage(config.BeforeChurn, &hookErrors, nil); len(hookErrors) > 0 {
-		log.Errorf("%v", hookErrors)
+	if ex.executeHooksForJobStage(config.BeforeChurn, &errs, nil); len(errs) > 0 {
+		log.Errorf("%v", errs)
 	}
 	switch ex.ChurnConfig.Mode {
 	case config.ChurnNamespaces:
 		ex.nsChurning = true // Enable namespace churning flag to prevent non namespaced objects to be churned
-		if !ex.nsRequired {
-			log.Info("No namespaces were created in this job, skipping churning stage")
-			return nil
-		}
-		return ex.churnNamespaces(ctx)
+		errs = append(errs, ex.churnNamespaces(ctx)...)
 	case config.ChurnObjects:
 		ex.churnObjects(ctx)
 	}
 	// Execute afterChurn hooks
-	if ex.executeHooksForJobStage(config.AfterChurn, &hookErrors, nil); len(hookErrors) > 0 {
-		log.Errorf("%v", hookErrors)
+	var afterHookErrs []error
+	if ex.executeHooksForJobStage(config.AfterChurn, &afterHookErrs, nil); len(afterHookErrs) > 0 {
+		log.Errorf("%v", afterHookErrs)
+		errs = append(errs, afterHookErrs...)
 	}
-	return nil
+	return errs
 }
 
 func (ex *JobExecutor) churnNamespaces(ctx context.Context) []error {
@@ -863,8 +930,12 @@ func (ex *JobExecutor) churnNamespaces(ctx context.Context) []error {
 	delPatch := fmt.Sprintf(`{"metadata": {"labels": {"%s": ""}}}`, config.KubeBurnerLabelChurnDelete)
 	cyclesCount := 0
 	now := time.Now().UTC()
-	// Create timer for the churn duration
-	timer := time.After(ex.ChurnConfig.Duration)
+	var timerC <-chan time.Time
+	if ex.ChurnConfig.Duration > 0 {
+		timer := time.NewTimer(ex.ChurnConfig.Duration)
+		defer timer.Stop()
+		timerC = timer.C
+	}
 	nsLabels := labels.Set{
 		config.KubeBurnerLabelJob:   ex.Name,
 		config.KubeBurnerLabelUUID:  ex.uuid,
@@ -872,11 +943,30 @@ func (ex *JobExecutor) churnNamespaces(ctx context.Context) []error {
 	}
 	// List namespace to churn
 	jobNamespaces, err := ex.clientSet.CoreV1().Namespaces().List(ctx, metav1.ListOptions{LabelSelector: labels.SelectorFromSet(nsLabels).String()})
-	nsList := jobNamespaces.Items
 	if err != nil {
 		return []error{fmt.Errorf("unable to list namespaces: %w", err)}
 	}
-	numToChurn := int(math.Max(float64(ex.ChurnConfig.Percent*len(jobNamespaces.Items)/100), 1))
+	nsList := jobNamespaces.Items
+	if len(nsList) == 0 {
+		log.Warn("No namespaces found matching job labels, skipping namespace churning")
+		return errs
+	}
+	if ex.NamespacedIterations {
+		// Perform natural sort by namespace suffix so randStart aligns with iteration ranges.
+		sort.Slice(nsList, func(i, j int) bool {
+			numI, okI := parseNamespaceIndex(nsList[i].Name)
+			numJ, okJ := parseNamespaceIndex(nsList[j].Name)
+			if okI != okJ {
+				return okI
+			}
+			if numI == numJ {
+				return nsList[i].Name < nsList[j].Name
+			}
+			return numI < numJ
+		})
+	}
+	numToChurn := int(math.Max(float64(ex.ChurnConfig.Percent*len(nsList)/100), 1))
+	numToChurn = min(numToChurn, len(nsList))
 
 	// Pre-load cluster-scoped objects once before the churn loop
 	clusterScopedCaches := ex.preloadClusterScopedObjects(ctx)
@@ -893,14 +983,22 @@ func (ex *JobExecutor) churnNamespaces(ctx context.Context) []error {
 		if numToChurn > len(nsList) {
 			numToChurn = (len(nsList) / repeatEveryNIterations) * repeatEveryNIterations
 		}
+		if numToChurn == 0 {
+			numToChurn = min(len(nsList), 1)
+		}
 		log.Debugf("Aligned numToChurn to %d (maxRepeatEveryNIterations=%d)", numToChurn, repeatEveryNIterations)
 	}
 
 	for {
+		if ctx.Err() != nil {
+			return errs
+		}
 		var randStart int
 		if ex.ChurnConfig.Duration > 0 {
 			select {
-			case <-timer:
+			case <-ctx.Done():
+				return errs
+			case <-timerC:
 				log.Info("Churn job complete")
 				return errs
 			default:
@@ -924,58 +1022,97 @@ func (ex *JobExecutor) churnNamespaces(ctx context.Context) []error {
 		} else if len(nsList)-numToChurn+1 > 0 {
 			randStart = rand.Intn(len(nsList) - numToChurn + 1)
 		}
-		// We need to perform a natural sort
-		sort.Slice(nsList, func(i, j int) bool {
-			// Get the number after the last '-'
-			numI, _ := strconv.Atoi(nsList[i].Name[strings.LastIndex(nsList[i].Name, "-")+1:])
-			numJ, _ := strconv.Atoi(nsList[j].Name[strings.LastIndex(nsList[j].Name, "-")+1:])
-			return numI < numJ
-		})
-		// Add label to namespaces to use label selector for deletion
-		for _, ns := range nsList[randStart : numToChurn+randStart] {
-			_, err = ex.clientSet.CoreV1().Namespaces().
-				Patch(ctx, ns.Name, types.StrategicMergePatchType, []byte(delPatch), metav1.PatchOptions{})
-			if err != nil {
-				log.Errorf("Error applying label to namespace %s: %v", ns.Name, err)
-				errs = append(errs, err)
-			}
-			ex.createdNamespaces[ns.Name] = false
+
+		cycleErrs, cont := ex.executeChurnNamespacesCycle(ctx, nsList[randStart:numToChurn+randStart], clusterScopedCaches, delPatch)
+		errs = append(errs, cycleErrs...)
+		if !cont {
+			return errs
 		}
-		// 1 hour timeout to delete namespace
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Hour)
-		// Delete shared cluster-scoped objects that serve the churned namespaces
-		// Some cluster-scoped objects need to be deleted in parallel with the namespaces, so we verify them only after namespace deletion
-		deletedObjects := ex.deleteClusterScopedObjects(cleanupCtx, clusterScopedCaches, randStart, numToChurn+randStart)
-		util.CleanupNamespacesByLabel(cleanupCtx, ex.clientSet, config.KubeBurnerLabelChurnDelete)
-		ex.verifyDelete(ctx, deletedObjects)
-		if ex.ChurnConfig.DeleteDelay > 0 {
-			log.Infof("Sleeping for %v after deletion", ex.ChurnConfig.DeleteDelay)
-			time.Sleep(ex.ChurnConfig.DeleteDelay)
+		cyclesCount++
+	}
+}
+
+func (ex *JobExecutor) executeChurnNamespacesCycle(
+	ctx context.Context,
+	churned []corev1.Namespace,
+	clusterScopedCaches []clusterScopedObjectCache,
+	delPatch string,
+) ([]error, bool) {
+	var errs []error
+	// Add label to namespaces to use label selector for deletion
+	for _, ns := range churned {
+		_, err := ex.clientSet.CoreV1().Namespaces().
+			Patch(ctx, ns.Name, types.StrategicMergePatchType, []byte(delPatch), metav1.PatchOptions{})
+		if err != nil {
+			log.Errorf("Error applying label to namespace %s: %v", ns.Name, err)
+			errs = append(errs, err)
 		}
-		// Re-create objects that were deleted
-		log.Infof("Re-creating %d deleted namespaces", numToChurn)
-		if jobErrs := ex.RunCreateJob(cleanupCtx, randStart, numToChurn+randStart); jobErrs != nil {
+		ex.createdNamespaces[ns.Name] = false
+	}
+
+	iterRanges := ex.churnedIterationRanges(churned)
+	// Bound cleanup and re-creation to at most 1 hour while still honoring parent ctx cancellation.
+	cleanupCtx, cancel := context.WithTimeout(ctx, time.Hour)
+	defer cancel()
+
+	// Delete shared cluster-scoped objects that serve the churned namespaces.
+	// Some cluster-scoped objects need to be deleted in parallel with the namespaces, so we verify them only after namespace deletion.
+	var deletedObjects []churnDeletedObject
+	for _, r := range iterRanges {
+		deletedObjects = append(deletedObjects, ex.deleteClusterScopedObjects(cleanupCtx, clusterScopedCaches, r.start, r.end)...)
+	}
+	if err := util.CleanupNamespacesByLabel(cleanupCtx, ex.clientSet, config.KubeBurnerLabelChurnDelete); err != nil {
+		log.Errorf("Error deleting churn namespaces: %v", err)
+		errs = append(errs, err)
+	}
+	ex.verifyDelete(cleanupCtx, deletedObjects)
+	if ex.ChurnConfig.DeleteDelay > 0 {
+		log.Infof("Sleeping for %v after deletion", ex.ChurnConfig.DeleteDelay)
+		if !sleepWithContext(ctx, ex.ChurnConfig.DeleteDelay) {
+			return errs, false
+		}
+	}
+	if ctx.Err() != nil {
+		return errs, false
+	}
+	// Re-create objects that were deleted
+	log.Infof("Re-creating %d deleted namespaces", len(churned))
+	for _, r := range iterRanges {
+		if jobErrs := ex.RunCreateJob(cleanupCtx, r.start, r.end); jobErrs != nil {
 			errs = append(errs, jobErrs...)
 		}
-		log.Infof("Sleeping for %v", ex.ChurnConfig.Delay)
-		time.Sleep(ex.ChurnConfig.Delay)
-		cyclesCount++
-		cancel()
 	}
+	if ex.ChurnConfig.Delay > 0 {
+		log.Infof("Sleeping for %v", ex.ChurnConfig.Delay)
+		if !sleepWithContext(ctx, ex.ChurnConfig.Delay) {
+			return errs, false
+		}
+	}
+	return errs, true
 }
 
 func (ex *JobExecutor) churnObjects(ctx context.Context) {
 	cyclesCount := 0
-	timer := time.After(ex.ChurnConfig.Duration)
+	var timerC <-chan time.Time
+	if ex.ChurnConfig.Duration > 0 {
+		timer := time.NewTimer(ex.ChurnConfig.Duration)
+		defer timer.Stop()
+		timerC = timer.C
+	}
 	now := time.Now().UTC()
 	var objectList *unstructured.UnstructuredList
 	var err error
 	var wg sync.WaitGroup
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		deletedObjects := []churnDeletedObject{}
 		if ex.ChurnConfig.Duration > 0 {
 			select {
-			case <-timer:
+			case <-ctx.Done():
+				return
+			case <-timerC:
 				log.Info("Churn job complete")
 				return
 			default:
@@ -1058,11 +1195,20 @@ func (ex *JobExecutor) churnObjects(ctx context.Context) {
 		ex.verifyDelete(ctx, deletedObjects)
 		if ex.ChurnConfig.DeleteDelay > 0 {
 			log.Infof("Sleeping for %v after deletion", ex.ChurnConfig.DeleteDelay)
-			time.Sleep(ex.ChurnConfig.DeleteDelay)
+			if !sleepWithContext(ctx, ex.ChurnConfig.DeleteDelay) {
+				return
+			}
+		}
+		if ctx.Err() != nil {
+			return
 		}
 		ex.reCreateDeletedObjects(ctx, deletedObjects)
-		log.Infof("Sleeping for %v", ex.ChurnConfig.Delay)
-		time.Sleep(ex.ChurnConfig.Delay)
+		if ex.ChurnConfig.Delay > 0 {
+			log.Infof("Sleeping for %v", ex.ChurnConfig.Delay)
+			if !sleepWithContext(ctx, ex.ChurnConfig.Delay) {
+				return
+			}
+		}
 		cyclesCount++
 	}
 }
