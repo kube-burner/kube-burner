@@ -22,6 +22,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -152,13 +153,19 @@ func (j *Job) UnmarshalYAML(unmarshal func(any) error) error {
 	return nil
 }
 
-// deepMerge recursively merges src into dst, handling both maps and slices with numeric keys
+// deepMerge recursively merges src into dst, handling both maps and slices
+// with numeric keys. Numeric keys in dot notation address list elements: they
+// merge into existing elements, and indices beyond the current length extend
+// the list. Maps with numeric keys assigned to fields missing from the
+// configuration are materialized as lists.
 func deepMerge(dst, src map[string]any) {
 	for key, srcVal := range src {
 		dstVal, exists := dst[key]
 
-		if !exists {
-			dst[key] = srcVal
+		if !exists || dstVal == nil {
+			// The destination field is new or null: --set addresses list
+			// elements with numeric keys, so materialize such maps as lists
+			dst[key] = normalizeSetVar(srcVal)
 			continue
 		}
 
@@ -166,20 +173,7 @@ func deepMerge(dst, src map[string]any) {
 		if dstSlice, dstIsSlice := dstVal.([]interface{}); dstIsSlice {
 			if srcMap, srcIsMap := srcVal.(map[string]interface{}); srcIsMap {
 				// src has numeric keys like {"0": {...}, "1": {...}}
-				for idxStr, idxVal := range srcMap {
-					if idx, err := strconv.Atoi(idxStr); err == nil && idx >= 0 && idx < len(dstSlice) {
-						// Merge into slice element
-						if elemMap, elemIsMap := dstSlice[idx].(map[string]interface{}); elemIsMap {
-							if idxValMap, idxValIsMap := idxVal.(map[string]interface{}); idxValIsMap {
-								deepMerge(elemMap, idxValMap)
-							} else {
-								dstSlice[idx] = idxVal
-							}
-						} else {
-							dstSlice[idx] = idxVal
-						}
-					}
-				}
+				dst[key] = mergeIntoSlice(dstSlice, srcMap)
 				continue
 			}
 		}
@@ -195,6 +189,81 @@ func deepMerge(dst, src map[string]any) {
 		// Otherwise, override with src value
 		dst[key] = srcVal
 	}
+}
+
+// mergeIntoSlice merges a map with numeric keys, as produced by --set dot
+// notation, into dstSlice. Indices within bounds merge into the existing
+// elements; indices beyond the current length are appended in ascending
+// index order. Returns the possibly reallocated slice.
+func mergeIntoSlice(dstSlice []interface{}, srcMap map[string]interface{}) []interface{} {
+	var pending []int
+	pendingVals := make(map[int]interface{}, len(srcMap))
+	for idxStr, idxVal := range srcMap {
+		idx, err := strconv.Atoi(idxStr)
+		if err != nil || idx < 0 {
+			continue
+		}
+		if idx < len(dstSlice) {
+			// Merge into existing slice element
+			if elemMap, elemIsMap := dstSlice[idx].(map[string]interface{}); elemIsMap {
+				if idxValMap, idxValIsMap := idxVal.(map[string]interface{}); idxValIsMap {
+					deepMerge(elemMap, idxValMap)
+					continue
+				}
+			}
+			dstSlice[idx] = idxVal
+		} else {
+			pending = append(pending, idx)
+			pendingVals[idx] = idxVal
+		}
+	}
+	sort.Ints(pending)
+	for _, idx := range pending {
+		dstSlice = append(dstSlice, normalizeSetVar(pendingVals[idx]))
+	}
+	return dstSlice
+}
+
+// normalizeSetVar recursively converts maps whose keys are all non-negative
+// integers into slices: --set uses numeric keys to address list indices, so
+// such maps represent lists when they create fields missing from the
+// configuration. Maps containing any non-numeric key are left as maps.
+func normalizeSetVar(v any) any {
+	val, isMap := v.(map[string]any)
+	if !isMap {
+		return v
+	}
+	if list, ok := numericMapToList(val); ok {
+		return list
+	}
+	for k, child := range val {
+		val[k] = normalizeSetVar(child)
+	}
+	return val
+}
+
+// numericMapToList converts m into a slice when all of its keys are
+// non-negative integers, placing the values in ascending index order.
+func numericMapToList(m map[string]any) ([]any, bool) {
+	if len(m) == 0 {
+		return nil, false
+	}
+	indices := make([]int, 0, len(m))
+	byIndex := make(map[int]any, len(m))
+	for k, v := range m {
+		idx, err := strconv.Atoi(k)
+		if err != nil || idx < 0 {
+			return nil, false
+		}
+		indices = append(indices, idx)
+		byIndex[idx] = v
+	}
+	sort.Ints(indices)
+	list := make([]any, 0, len(indices))
+	for _, idx := range indices {
+		list = append(list, normalizeSetVar(byIndex[idx]))
+	}
+	return list, true
 }
 
 // applySetVars merges setVars into the raw YAML map before unmarshaling to Spec
