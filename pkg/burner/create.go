@@ -727,7 +727,7 @@ func (ex *JobExecutor) notifyMidpoint() {
 func (ex *JobExecutor) waitForCompletion(ctx context.Context, iterationStart, iterationEnd int, ns string, namespacesWaited map[string]bool) []error {
 	log.Infof("Waiting up to %s for actions to be completed", ex.MaxWaitTimeout)
 	// This semaphore limits the maximum number of concurrent goroutines
-	sem := make(chan int, int(ex.restConfig.QPS))
+	sem := make(chan int, max(1, int(ex.restConfig.QPS)))
 	errChan := make(chan []error, 1)
 	var wg sync.WaitGroup
 	for i := iterationStart; i < iterationEnd; i++ {
