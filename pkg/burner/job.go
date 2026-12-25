@@ -111,6 +111,8 @@ func Run(configSpec config.Spec, kubeClientProvider *config.KubeClientProvider, 
 
 		if err := handlePreloadImages(ctx, jobExecutors, kubeClientProvider); err != nil {
 			log.Error(err.Error())
+			errs = append(errs, err)
+			res <- 1
 			return
 		}
 
