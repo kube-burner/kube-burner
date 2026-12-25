@@ -176,6 +176,7 @@ func (ex *JobExecutor) Verify(ctx context.Context, expectedIterations *int) bool
 		}
 		err := util.RetryWithExponentialBackOff(func() (done bool, err error) {
 			replicas = 0
+			listOptions.Continue = ""
 			for {
 				objList, err = ex.dynamicClient.Resource(obj.gvr).Namespace(metav1.NamespaceAll).List(ctx, listOptions)
 				if err != nil {
