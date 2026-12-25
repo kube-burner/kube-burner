@@ -265,7 +265,10 @@ func Run(configSpec config.Spec, kubeClientProvider *config.KubeClientProvider, 
 			errs, innerRC = jobExecutor.CollectAndLogBackgroundHookResults(errs, innerRC)
 		}
 		if globalConfig.WaitWhenFinished {
-			runWaitList(ctx, jobExecutors)
+			if waitErrs := runWaitList(ctx, jobExecutors); len(waitErrs) > 0 {
+				errs = append(errs, waitErrs...)
+				innerRC = 1
+			}
 		}
 		// We initialize garbage collection as soon as the benchmark finishes
 		if globalConfig.GC {
