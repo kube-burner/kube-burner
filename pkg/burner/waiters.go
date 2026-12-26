@@ -156,6 +156,10 @@ func (ex *JobExecutor) waitForReplicas(ctx context.Context, ns string, obj *obje
 			if err != nil {
 				return false, err
 			}
+			// The API omits a zero ready count.
+			if readyReplicas == nil {
+				readyReplicas = int64(0)
+			}
 			if replicas != readyReplicas {
 				log.Debugf("Waiting for replicas from %s in ns %s to be ready", obj.Kind, ns)
 				return false, nil
