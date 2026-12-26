@@ -494,7 +494,7 @@ func runWaitList(ctx context.Context, jobExecutors []JobExecutor) []error {
 	for _, executor := range jobExecutors {
 		log.Infof("Waiting up to %s for actions to be completed", executor.MaxWaitTimeout)
 		var wg sync.WaitGroup
-		sem := make(chan struct{}, int(executor.restConfig.QPS))
+		sem := make(chan struct{}, max(1, int(executor.restConfig.QPS)))
 		for ns := range executor.createdNamespaces {
 			ns := ns
 			sem <- struct{}{}
