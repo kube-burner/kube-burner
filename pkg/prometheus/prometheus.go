@@ -85,13 +85,17 @@ func (p *Prometheus) ScrapeJobsMetrics(jobList ...Job) error {
 			for _, metric := range metricProfile.metrics {
 				docsToIndex := make(map[string][]any, 2)
 				requiresInstant := false
-				t, _ := template.New("").Parse(metric.Query)
+				t, err := template.New("").Parse(metric.Query)
+				if err != nil {
+					log.Warnf("Error parsing query from metric %s: %v", metric.MetricName, err)
+					continue
+				}
+				renderedQuery.Reset()
 				if err := t.Execute(&renderedQuery, vars); err != nil {
 					log.Warnf("Error rendering query from metric %s: %v", metric.MetricName, err)
 					continue
 				}
 				query := renderedQuery.String()
-				renderedQuery.Reset()
 				if metric.Instant {
 					if metric.CaptureStart {
 						docsToIndex[metric.MetricName+"-start"] = append(docsToIndex[metric.MetricName+"-start"], p.runInstantQuery(query, metric.MetricName+"-start", jobStart, eachJob)...)

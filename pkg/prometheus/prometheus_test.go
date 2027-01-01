@@ -15,13 +15,15 @@
 package prometheus
 
 import (
+	"net/http"
 	"testing"
 	"time"
 
+	"github.com/cloud-bulldozer/go-commons/v2/indexers"
+	"github.com/kube-burner/kube-burner/v2/pkg/config"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-
-	"github.com/kube-burner/kube-burner/v2/pkg/config"
+	"github.com/onsi/gomega/ghttp"
 	"github.com/prometheus/common/model"
 )
 
@@ -29,6 +31,38 @@ func TestPrometheus(t *testing.T) {
 	RegisterFailHandler(Fail)
 	RunSpecs(t, "Prometheus Suite")
 }
+
+var _ = Describe("ScrapeJobsMetrics", func() {
+	DescribeTable("renders each query independently", func(firstQuery string, expected ...string) {
+		server := ghttp.NewServer()
+		defer server.Close()
+		response := ghttp.RespondWith(http.StatusOK, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+		server.AppendHandlers(response) // Initial connection check
+		for _, query := range expected {
+			server.AppendHandlers(ghttp.CombineHandlers(ghttp.VerifyFormKV("query", query), response))
+		}
+
+		indexer, err := indexers.NewIndexer(indexers.IndexerConfig{
+			Type:             indexers.LocalIndexer,
+			MetricsDirectory: GinkgoT().TempDir(),
+		})
+		Expect(err).NotTo(HaveOccurred())
+		p, err := NewPrometheusClient(config.Spec{}, server.URL(), Auth{}, time.Second, nil, indexer)
+		Expect(err).NotTo(HaveOccurred())
+		p.MetricProfiles = []metricProfile{{metrics: []metricDefinition{
+			{MetricName: "first", Query: firstQuery, Instant: true},
+			{MetricName: "second", Query: "vector(2)", Instant: true},
+		}}}
+
+		start := time.Unix(0, 0)
+		Expect(p.ScrapeJobsMetrics(Job{Start: start, End: start.Add(time.Minute)})).To(Succeed())
+		Expect(server.ReceivedRequests()).To(HaveLen(1 + len(expected)))
+	},
+		Entry("after a partial render", `prefix{{index "x" 2}}`, "vector(2)"),
+		Entry("after a parse error", "{{", "vector(2)"),
+		Entry("with valid queries", "rate(requests[{{.elapsed}}])", "rate(requests[60s])", "vector(2)"),
+	)
+})
 
 var _ = Describe("createMetric groupId tagging", func() {
 	var (
