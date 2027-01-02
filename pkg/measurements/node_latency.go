@@ -191,7 +191,9 @@ func (n *nodeLatency) Collect(measurementWg *sync.WaitGroup) {
 			case corev1.NodePIDPressure:
 				nodePIDPressure = c.LastTransitionTime.UTC()
 			case corev1.NodeReady:
-				nodeReady = c.LastTransitionTime.UTC()
+				if c.Status == corev1.ConditionTrue {
+					nodeReady = c.LastTransitionTime.UTC()
+				}
 			}
 		}
 		n.Metrics.Store(string(node.UID), NodeMetric{
